@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-14
+
 ### Changed
 - **A successful job's output is logged up to 2000 characters, not 200.** Jobs that print
   a summary (a sync's counts, a report's totals) had it cut in the middle, and the
@@ -202,6 +204,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docker socket read-only access
 - Minimal dependencies (aiodocker, python-dateutil)
 
+[2.4.2]: https://github.com/qodevai/cronjobs/releases/tag/v2.4.2
 [2.4.1]: https://github.com/qodevai/cronjobs/releases/tag/v2.4.1
 [2.4.0]: https://github.com/qodevai/cronjobs/releases/tag/v2.4.0
 [2.3.1]: https://github.com/qodevai/cronjobs/releases/tag/v2.3.1
