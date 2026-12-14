@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 
 import aiodocker
@@ -23,12 +24,33 @@ logger = logging.getLogger(__name__)
 CONTAINER_NOT_FOUND_STATUS = 404
 EXEC_TIMEOUT_SECONDS = 60 * 60  # 1 hour
 
-# How much of a job's captured output to log. A successful run just needs a short
-# confirmation snippet; a failed run needs the *tail*, because errors and tracebacks
-# surface at the end of the output — logging the head (the first 200 chars) usually
-# shows only startup noise and hides the actual failure.
-SUCCESS_OUTPUT_CHARS = 200
+DEFAULT_SUCCESS_OUTPUT_CHARS = 2000
+
+
+def _success_output_chars() -> int:
+    """Read ``SUCCESS_OUTPUT_CHARS`` from the environment; refuse a value that is not a count."""
+    raw = os.getenv("SUCCESS_OUTPUT_CHARS", str(DEFAULT_SUCCESS_OUTPUT_CHARS)).strip()
+    if not raw.isdecimal():
+        raise ValueError(f"SUCCESS_OUTPUT_CHARS must be a whole number of 0 or more, got {raw!r}")
+    return int(raw)
+
+
+# How much of a job's captured output to log. A successful run logs the *head*: jobs that
+# print a summary (a sync's counts, a report's totals) put it there, and the scheduler's
+# log is often the only place that summary is kept. 200 chars, the limit until 2.4.1, cut
+# such summaries in the middle, so the default is 2000 and SUCCESS_OUTPUT_CHARS sets
+# another limit (0 logs no output). A failed run needs the *tail*, because errors and
+# tracebacks surface at the end of the output — the head usually shows only startup noise
+# and hides the actual failure.
+SUCCESS_OUTPUT_CHARS = _success_output_chars()
 FAILURE_OUTPUT_CHARS = 4000
+
+
+def _head(text: str, limit: int) -> str:
+    """Return the first ``limit`` characters of ``text``, marked when content was dropped."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n…[truncated to first {limit} chars]"
 
 
 def _tail(text: str, limit: int) -> str:
@@ -151,12 +173,12 @@ async def execute_job(docker_client: aiodocker.Docker, job: Job) -> int:
 
             if exit_code == 0:
                 status = "success"
-                if output:
+                if output and SUCCESS_OUTPUT_CHARS:
                     logger.info(
                         "Job %s completed successfully (exit code: %d). Output: %s",
                         job.id,
                         exit_code,
-                        output[:SUCCESS_OUTPUT_CHARS],
+                        _head(output, SUCCESS_OUTPUT_CHARS),
                     )
                 else:
                     logger.info(

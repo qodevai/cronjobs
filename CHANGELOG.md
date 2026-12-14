@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **A successful job's output is logged up to 2000 characters, not 200.** Jobs that print
+  a summary (a sync's counts, a report's totals) had it cut in the middle, and the
+  scheduler's log is often the only place that summary is kept. The new environment
+  variable `SUCCESS_OUTPUT_CHARS` sets another limit; `0` logs no output of successful
+  jobs, and a value that is not a whole number stops the scheduler at start. Output beyond
+  the limit is now marked with `…[truncated to first N chars]`. Set
+  `SUCCESS_OUTPUT_CHARS=200` to keep the old amount.
+
 ## [2.4.1] - 2026-11-12
 
 ### Security

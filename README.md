@@ -176,6 +176,25 @@ services:
 - `WARNING`: Warning messages (invalid labels, failed jobs)
 - `ERROR`: Error messages only
 
+### Job output in the log
+
+The scheduler logs what a job printed, with the job's id, when the job ends:
+
+- **A successful job:** the first 2000 characters. Set `SUCCESS_OUTPUT_CHARS` to another
+  limit; `0` logs no output of successful jobs.
+- **A failed job:** the last 4000 characters, because an error is at the end.
+
+Output beyond a limit is dropped, and the log line says so (`…[truncated to first 2000 chars]`).
+A job whose result should be readable in the log puts it first.
+
+```yaml
+services:
+  scheduler:
+    image: qodev/cronjobs:latest
+    environment:
+      - SUCCESS_OUTPUT_CHARS=500  # default 2000
+```
+
 ### OpenTelemetry (metrics & traces)
 
 The scheduler can export [OpenTelemetry](https://opentelemetry.io/) metrics and traces over
