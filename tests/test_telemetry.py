@@ -171,8 +171,17 @@ from opentelemetry import _logs
 from opentelemetry.sdk._logs import LoggerProvider
 from cronjob_scheduler import telemetry
 
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+
 assert telemetry.init_telemetry() is True
 installed = isinstance(_logs.get_logger_provider(), LoggerProvider)
+if installed:
+    # The module-level output_logger was created before the provider existed. It must
+    # reach the provider installed since, or every record would be dropped in silence.
+    exported = InMemoryLogRecordExporter()
+    telemetry._logger_provider.add_log_record_processor(SimpleLogRecordProcessor(exported))
+    telemetry.emit_job_output("out", job_id="j", container_name="c", status="success", exit_code=0)
+    assert [each.log_record.body for each in exported.get_finished_logs()] == ["out"]
 print("logs on" if installed and telemetry._logger_provider is not None else "logs off", flush=True)
 os._exit(0)  # no flush to the endpoint, which does not exist
 """
