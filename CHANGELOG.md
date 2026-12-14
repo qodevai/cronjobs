@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-14
+
 ### Added
 - **A job's output is exported as an OpenTelemetry log record.** With telemetry enabled,
   each run that printed something produces one log record: the whole output as the body
@@ -217,6 +219,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docker socket read-only access
 - Minimal dependencies (aiodocker, python-dateutil)
 
+[2.5.0]: https://github.com/qodevai/cronjobs/releases/tag/v2.5.0
 [2.4.2]: https://github.com/qodevai/cronjobs/releases/tag/v2.4.2
 [2.4.1]: https://github.com/qodevai/cronjobs/releases/tag/v2.4.1
 [2.4.0]: https://github.com/qodevai/cronjobs/releases/tag/v2.4.0
