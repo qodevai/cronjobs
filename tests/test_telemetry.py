@@ -1,5 +1,10 @@
 """Tests for the OpenTelemetry integration."""
 
+import os
+import subprocess
+import sys
+
+import pytest
 from opentelemetry.metrics import CallbackOptions
 
 from cronjob_scheduler import telemetry
@@ -128,3 +133,72 @@ def test_build_resource_respects_env_service_name(monkeypatch):
 
     resource = telemetry._build_resource()
     assert resource.attributes["service.name"] == "scheduler"
+
+
+def test_emit_job_output_is_safe_when_disabled():
+    """Emitting a job's output never raises with no logger provider installed."""
+    telemetry.emit_job_output(
+        "out", job_id="job", container_name="c", status="success", exit_code=0
+    )
+
+
+def test_output_logs_are_on_unless_the_logs_exporter_is_none(monkeypatch):
+    """OTEL_LOGS_EXPORTER=none turns the job-output records off; anything else leaves them on."""
+    monkeypatch.delenv("OTEL_LOGS_EXPORTER", raising=False)
+    assert telemetry._output_logs_enabled() is True
+    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "otlp")
+    assert telemetry._output_logs_enabled() is True
+    monkeypatch.setenv("OTEL_LOGS_EXPORTER", " None ")
+    assert telemetry._output_logs_enabled() is False
+
+
+def test_a_logs_endpoint_alone_enables_telemetry(monkeypatch):
+    """The signal-specific logs endpoint counts as a configured endpoint."""
+    for name in (
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert telemetry._telemetry_endpoint() is None
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://example.invalid/v1/logs")
+    assert telemetry._telemetry_endpoint() == "https://example.invalid/v1/logs"
+
+
+INIT_SCRIPT = """
+import os
+from opentelemetry import _logs
+from opentelemetry.sdk._logs import LoggerProvider
+from cronjob_scheduler import telemetry
+
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+
+assert telemetry.init_telemetry() is True
+installed = isinstance(_logs.get_logger_provider(), LoggerProvider)
+if installed:
+    # The module-level output_logger was created before the provider existed. It must
+    # reach the provider installed since, or every record would be dropped in silence.
+    exported = InMemoryLogRecordExporter()
+    telemetry._logger_provider.add_log_record_processor(SimpleLogRecordProcessor(exported))
+    telemetry.emit_job_output("out", job_id="j", container_name="c", status="success", exit_code=0)
+    assert [each.log_record.body for each in exported.get_finished_logs()] == ["out"]
+print("logs on" if installed and telemetry._logger_provider is not None else "logs off", flush=True)
+os._exit(0)  # no flush to the endpoint, which does not exist
+"""
+
+
+@pytest.mark.parametrize(("logs_exporter", "expected"), [(None, "logs on"), ("none", "logs off")])
+def test_init_telemetry_installs_the_logger_provider(logs_exporter, expected):
+    """init_telemetry() sets up the logs signal with the locked SDK, unless it is off."""
+    # In a process of its own, because the global providers can be set only once.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("OTEL_")}
+    env["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://127.0.0.1:9"
+    if logs_exporter:
+        env["OTEL_LOGS_EXPORTER"] = logs_exporter
+
+    done = subprocess.run(
+        [sys.executable, "-c", INIT_SCRIPT], env=env, capture_output=True, text=True, timeout=60
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == expected

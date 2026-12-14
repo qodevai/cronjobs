@@ -1,5 +1,5 @@
 """
-OpenTelemetry integration for metrics and traces.
+OpenTelemetry integration for metrics, traces, and the output of jobs as log records.
 
 Telemetry is **opt-in and vendor-neutral**: it is configured entirely through the
 standard ``OTEL_*`` environment variables and stays a no-op unless an OTLP endpoint
@@ -18,6 +18,14 @@ What it emits when enabled:
     - One ``cronjob.execute`` span per run. The span's W3C trace context is injected
       into the executed command's environment (``TRACEPARENT`` / ``TRACESTATE``) so an
       instrumented job can continue the same trace. See ``executor.py``.
+- Logs
+    - One log record per run that printed something: the job's output, cut to the same
+      limits as in the scheduler's own log. It is emitted inside the run's span, so it
+      carries that span's trace and span id, and it has the attributes
+      ``cronjob.job_id``, ``cronjob.container_name``, ``cronjob.status`` and
+      ``cronjob.exit_code``. A successful run's record is ``INFO``, any other ``WARN``.
+      The scheduler's own log lines are not exported. ``OTEL_LOGS_EXPORTER=none`` turns
+      the records off and leaves metrics and traces on.
 
 Enable it by setting ``OTEL_EXPORTER_OTLP_ENDPOINT`` (and usually
 ``OTEL_EXPORTER_OTLP_HEADERS`` and ``OTEL_RESOURCE_ATTRIBUTES``). Set
@@ -29,7 +37,8 @@ import os
 import threading
 from collections.abc import Callable
 
-from opentelemetry import metrics, trace
+from opentelemetry import _logs, metrics, trace
+from opentelemetry._logs import SeverityNumber
 from opentelemetry.metrics import CallbackOptions, Observation
 
 logger = logging.getLogger(__name__)
@@ -38,6 +47,7 @@ logger = logging.getLogger(__name__)
 # real providers these resolve to no-op proxies, so recording is always safe to call.
 _meter = metrics.get_meter("cronjob_scheduler")
 tracer = trace.get_tracer("cronjob_scheduler")
+output_logger = _logs.get_logger("cronjob_scheduler")
 
 cronjob_executions = _meter.create_counter(
     "cronjob.executions",
@@ -149,6 +159,31 @@ cronjob_last_run_failed = _meter.create_observable_gauge(
 # Providers are kept module-global so shutdown_telemetry() can flush them on exit.
 _meter_provider = None
 _tracer_provider = None
+_logger_provider = None
+
+
+def emit_job_output(
+    output: str, *, job_id: str, container_name: str, status: str, exit_code: int
+) -> None:
+    """
+    Emit a job's output as one log record of the run.
+
+    Call it inside the run's span: the record takes the trace and span id from the current
+    context, which is what links the output to the run in a backend. A no-op until
+    init_telemetry() installs a logger provider.
+    """
+    succeeded = status == "success"
+    output_logger.emit(
+        body=output,
+        severity_number=SeverityNumber.INFO if succeeded else SeverityNumber.WARN,
+        severity_text="INFO" if succeeded else "WARN",
+        attributes={
+            "cronjob.job_id": job_id,
+            "cronjob.container_name": container_name,
+            "cronjob.status": status,
+            "cronjob.exit_code": exit_code,
+        },
+    )
 
 
 def _telemetry_endpoint() -> str | None:
@@ -157,7 +192,13 @@ def _telemetry_endpoint() -> str | None:
         os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
         or os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
         or os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        or os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
     )
+
+
+def _output_logs_enabled() -> bool:
+    """Job output is exported as log records unless ``OTEL_LOGS_EXPORTER`` is ``none``."""
+    return os.getenv("OTEL_LOGS_EXPORTER", "otlp").strip().lower() != "none"
 
 
 def _build_resource():
@@ -178,13 +219,13 @@ def _build_resource():
 
 def init_telemetry() -> bool:
     """
-    Initialise OpenTelemetry metrics and traces from environment configuration.
+    Initialise OpenTelemetry metrics, traces, and logs from environment configuration.
 
     Returns:
         True if telemetry was enabled, False if it stayed a no-op (not configured or
         explicitly disabled).
     """
-    global _meter_provider, _tracer_provider
+    global _meter_provider, _tracer_provider, _logger_provider
 
     if os.getenv("OTEL_SDK_DISABLED", "").strip().lower() == "true":
         logger.info("OpenTelemetry disabled via OTEL_SDK_DISABLED")
@@ -194,7 +235,7 @@ def init_telemetry() -> bool:
     if not endpoint:
         logger.debug(
             "OpenTelemetry not configured (no OTEL_EXPORTER_OTLP_ENDPOINT); "
-            "metrics and traces are disabled"
+            "metrics, traces, and logs are disabled"
         )
         return False
 
@@ -209,7 +250,8 @@ def init_telemetry() -> bool:
     resource = _build_resource()
 
     # Exporters read OTEL_EXPORTER_OTLP_ENDPOINT / _HEADERS / _PROTOCOL from the environment
-    # and append the /v1/metrics and /v1/traces paths to the base endpoint themselves.
+    # and append the /v1/metrics, /v1/traces, and /v1/logs paths to the base endpoint
+    # themselves.
     _meter_provider = MeterProvider(
         resource=resource,
         metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter())],
@@ -219,6 +261,17 @@ def init_telemetry() -> bool:
     _tracer_provider = TracerProvider(resource=resource)
     _tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(_tracer_provider)
+
+    if _output_logs_enabled():
+        # The logs signal of the Python SDK is not stable yet (hence the underscores). Only
+        # this block and emit_job_output() touch it; the lock file pins the version.
+        from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+        from opentelemetry.sdk._logs import LoggerProvider
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+        _logger_provider = LoggerProvider(resource=resource)
+        _logger_provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+        _logs.set_logger_provider(_logger_provider)
 
     logger.info("OpenTelemetry initialised (OTLP endpoint: %s)", endpoint)
     return True
@@ -230,3 +283,5 @@ def shutdown_telemetry() -> None:
         _tracer_provider.shutdown()
     if _meter_provider is not None:
         _meter_provider.shutdown()
+    if _logger_provider is not None:
+        _logger_provider.shutdown()
