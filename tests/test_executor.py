@@ -5,7 +5,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from dateutil.rrule import HOURLY, rrule
 
-from cronjob_scheduler.executor import FAILURE_OUTPUT_CHARS, _tail, execute_job
+from cronjob_scheduler import executor
+from cronjob_scheduler.executor import (
+    DEFAULT_SUCCESS_OUTPUT_CHARS,
+    FAILURE_OUTPUT_CHARS,
+    _head,
+    _success_output_chars,
+    _tail,
+    execute_job,
+)
 from cronjob_scheduler.models import ANCHOR, Job
 
 
@@ -244,3 +252,92 @@ async def test_execute_job_failure_logs_output_tail(caplog):
 
     assert exit_code == 1
     assert "RuntimeError: boom" in caplog.text  # the real error is now visible in the log
+
+
+def _docker_running(output: str, exit_code: int = 0) -> MagicMock:
+    """A Docker client whose one container prints ``output`` and exits with ``exit_code``."""
+    mock_docker = MagicMock()
+    mock_container = AsyncMock()
+    mock_docker.containers.get = AsyncMock(return_value=mock_container)
+
+    mock_msg = MagicMock()
+    mock_msg.data = output.encode()
+    mock_stream = AsyncMock()
+    mock_stream.read_out = AsyncMock(side_effect=[mock_msg, None])
+
+    mock_exec = AsyncMock()
+    mock_exec.start = MagicMock(return_value=mock_stream)
+    mock_exec.inspect = AsyncMock(return_value={"ExitCode": exit_code})
+    mock_container.exec = AsyncMock(return_value=mock_exec)
+    return mock_docker
+
+
+def test_head_keeps_start_and_marks_truncation():
+    """_head returns the start of the text (where a summary is) and flags truncation."""
+    assert _head("short output", 100) == "short output"
+
+    out = _head("SUMMARY_START" + "x" * 500 + "LATE_DETAIL", 100)
+    assert out.startswith("SUMMARY_START")
+    assert "LATE_DETAIL" not in out
+    assert out.endswith("…[truncated to first 100 chars]")
+
+
+def test_success_output_chars_default(monkeypatch):
+    """Without the variable the limit is the default, which holds a summary of some lines."""
+    monkeypatch.delenv("SUCCESS_OUTPUT_CHARS", raising=False)
+    assert _success_output_chars() == DEFAULT_SUCCESS_OUTPUT_CHARS == 2000
+
+
+def test_success_output_chars_from_environment(monkeypatch):
+    """SUCCESS_OUTPUT_CHARS sets the limit; 0 is allowed."""
+    monkeypatch.setenv("SUCCESS_OUTPUT_CHARS", " 500 ")
+    assert _success_output_chars() == 500
+    monkeypatch.setenv("SUCCESS_OUTPUT_CHARS", "0")
+    assert _success_output_chars() == 0
+
+
+@pytest.mark.parametrize("value", ["", "many", "-1", "1.5"])
+def test_success_output_chars_refuses_a_value_that_is_no_count(monkeypatch, value):
+    """A value that is not a whole number of 0 or more stops the scheduler at start."""
+    monkeypatch.setenv("SUCCESS_OUTPUT_CHARS", value)
+    with pytest.raises(ValueError, match="SUCCESS_OUTPUT_CHARS"):
+        _success_output_chars()
+
+
+@pytest.mark.asyncio
+async def test_execute_job_success_logs_a_summary_longer_than_200_chars(caplog):
+    """A successful job's summary of some hundred chars is logged whole, with no marker."""
+    summary = "# sync\n\n" + "- figure: 12345\n" * 30 + "RESULT_AT_THE_END"
+    assert 200 < len(summary) < DEFAULT_SUCCESS_OUTPUT_CHARS
+
+    with caplog.at_level("INFO"):
+        exit_code = await execute_job(_docker_running(summary), create_test_job())
+
+    assert exit_code == 0
+    assert "RESULT_AT_THE_END" in caplog.text
+    assert "truncated" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_execute_job_success_cuts_output_beyond_the_limit(caplog, monkeypatch):
+    """Output beyond the limit is cut after its head, and the log says so."""
+    monkeypatch.setattr(executor, "SUCCESS_OUTPUT_CHARS", 50)
+
+    with caplog.at_level("INFO"):
+        await execute_job(_docker_running("HEAD" + "x" * 500 + "LATE_DETAIL"), create_test_job())
+
+    assert "Output: HEAD" in caplog.text
+    assert "LATE_DETAIL" not in caplog.text
+    assert "…[truncated to first 50 chars]" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_execute_job_success_logs_no_output_at_limit_zero(caplog, monkeypatch):
+    """With the limit 0 a successful job is logged without any of its output."""
+    monkeypatch.setattr(executor, "SUCCESS_OUTPUT_CHARS", 0)
+
+    with caplog.at_level("INFO"):
+        await execute_job(_docker_running("SECRET_LOOKING_OUTPUT"), create_test_job())
+
+    assert "completed successfully (exit code: 0)" in caplog.text
+    assert "SECRET_LOOKING_OUTPUT" not in caplog.text

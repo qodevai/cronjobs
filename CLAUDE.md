@@ -462,7 +462,7 @@ Set via `LOG_LEVEL` environment variable in main.py:66. Format is: `timestamp [l
 
 5. **Case sensitivity**: RRULEs are normalized to uppercase internally, but the user-facing API accepts any case.
 
-6. **Job output capture**: The executor captures job output for logging when jobs fail (executor.py:52-58). Successful jobs only log at DEBUG level.
+6. **Job output capture**: The executor logs a job's output when the job ends (`executor.py`): the head of a successful job's output (`SUCCESS_OUTPUT_CHARS`, default 2000, from the environment) at INFO, and the tail of a failed job's output (`FAILURE_OUTPUT_CHARS`) at WARNING. Both mark dropped output.
 
 ### Alpine Linux Gotchas
 
