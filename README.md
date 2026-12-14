@@ -14,7 +14,7 @@ A Docker-native cronjob scheduler that monitors containers and executes schedule
 - **Event-driven**: Automatically detects container changes
 - **Concurrent execution**: Runs multiple jobs in parallel
 - **No persistent storage**: Fully in-memory, stateless design
-- **OpenTelemetry-ready**: Optional, vendor-neutral metrics and traces, including trace-context propagation into executed jobs ([details](#opentelemetry-metrics--traces))
+- **OpenTelemetry-ready**: Optional, vendor-neutral metrics, traces and job output as log records, including trace-context propagation into executed jobs ([details](#opentelemetry-metrics--traces))
 
 ## Quick Start
 
@@ -197,8 +197,8 @@ services:
 
 ### OpenTelemetry (metrics & traces)
 
-The scheduler can export [OpenTelemetry](https://opentelemetry.io/) metrics and traces over
-OTLP/HTTP. It is **opt-in and vendor-neutral** — configured entirely through the standard
+The scheduler can export [OpenTelemetry](https://opentelemetry.io/) metrics, traces, and the
+output of jobs as log records over OTLP/HTTP. It is **opt-in and vendor-neutral** — configured entirely through the standard
 `OTEL_*` environment variables, with no specific backend assumed. When no OTLP endpoint is
 configured, telemetry stays a no-op and adds no overhead.
 
@@ -223,12 +223,13 @@ Recognised environment variables (all standard OpenTelemetry SDK variables):
 
 | Variable | Purpose |
 | --- | --- |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base OTLP/HTTP endpoint. **Telemetry is disabled unless this (or a signal-specific endpoint) is set.** The exporter appends `/v1/metrics` and `/v1/traces`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base OTLP/HTTP endpoint. **Telemetry is disabled unless this (or a signal-specific endpoint) is set.** The exporter appends `/v1/metrics`, `/v1/traces`, and `/v1/logs`. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Comma-separated headers, e.g. `Authorization=Basic abc123`. |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | Defaults to `http/protobuf` (the only protocol bundled). |
 | `OTEL_RESOURCE_ATTRIBUTES` | Resource attributes, e.g. `service.namespace=...,service.name=...`. |
 | `OTEL_SERVICE_NAME` | Shorthand for `service.name` (defaults to `cronjob-scheduler`). |
 | `OTEL_SDK_DISABLED` | Set to `true` to force telemetry off even when an endpoint is configured. |
+| `OTEL_LOGS_EXPORTER` | Set to `none` to keep job output out of the telemetry. Metrics and traces stay on. |
 
 #### What gets emitted
 
@@ -263,6 +264,24 @@ design.
 Each run produces one `cronjob.execute` span (service = the scheduler) carrying `cronjob.job_id`,
 `cronjob.container_name`, `cronjob.command`, `cronjob.exit_code`, and `cronjob.status`. The span
 is marked as an error when the job exits non-zero, times out, or fails to start.
+
+**Logs**
+
+Each run that printed something produces one log record with the job's output as its body:
+the whole output in one record, however many lines it has. The record is emitted inside
+the `cronjob.execute` span, so it carries that span's trace id and span id, and a backend
+can show a run's output next to the run and lead from the output back to the run. It has
+the attributes `cronjob.job_id`, `cronjob.container_name`, `cronjob.status`, and
+`cronjob.exit_code`. A successful run's record has the severity `INFO`, a failed run's
+`WARN`.
+
+The output is cut as in the scheduler's own log (see [Job output in the log](#job-output-in-the-log)):
+the first `SUCCESS_OUTPUT_CHARS` characters of a successful run, the last 4000 of a failed
+one. `SUCCESS_OUTPUT_CHARS=0` sends no output of successful runs.
+
+Job output can hold whatever a job prints. If it must not reach the telemetry backend, set
+`OTEL_LOGS_EXPORTER=none`. The scheduler's own log lines are never exported; they stay on
+stdout.
 
 #### Linking the executed job to the trace
 

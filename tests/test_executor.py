@@ -341,3 +341,109 @@ async def test_execute_job_success_logs_no_output_at_limit_zero(caplog, monkeypa
 
     assert "completed successfully (exit code: 0)" in caplog.text
     assert "SECRET_LOOKING_OUTPUT" not in caplog.text
+
+
+@pytest.fixture
+def exported_logs(monkeypatch):
+    """Route the executor's job-output records and spans to in-memory SDK providers."""
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from cronjob_scheduler import telemetry
+
+    logs = InMemoryLogRecordExporter()
+    logger_provider = LoggerProvider(shutdown_on_exit=False)
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
+    monkeypatch.setattr(telemetry, "output_logger", logger_provider.get_logger("test"))
+
+    spans = InMemorySpanExporter()
+    tracer_provider = TracerProvider(shutdown_on_exit=False)
+    tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
+    monkeypatch.setattr(executor, "tracer", tracer_provider.get_tracer("test"))
+
+    return logs, spans
+
+
+@pytest.mark.asyncio
+async def test_execute_job_emits_its_output_as_a_log_record_of_the_run(exported_logs):
+    """A successful job's output is one INFO record that carries the run's trace and span id."""
+    from opentelemetry._logs import SeverityNumber
+
+    logs, spans = exported_logs
+    summary = "sync: created 3\n\n# Sync\n- complete: true"
+
+    await execute_job(_docker_running(summary), create_test_job())
+
+    [exported] = logs.get_finished_logs()
+    record = exported.log_record
+    [span] = spans.get_finished_spans()
+    assert record.body == summary  # the whole multi-line output in one record
+    assert record.severity_number == SeverityNumber.INFO
+    assert dict(record.attributes) == {
+        "cronjob.job_id": "job1",
+        "cronjob.container_name": "test-container",
+        "cronjob.status": "success",
+        "cronjob.exit_code": 0,
+    }
+    assert record.trace_id == span.context.trace_id
+    assert record.span_id == span.context.span_id
+
+
+@pytest.mark.asyncio
+async def test_execute_job_emits_a_failed_jobs_output_tail_as_a_warning(exported_logs):
+    """A failed job's record is WARN and holds the tail of the output, where the error is."""
+    from opentelemetry._logs import SeverityNumber
+
+    logs, _ = exported_logs
+    output = "noise\n" * 2000 + "RuntimeError: boom"
+
+    await execute_job(_docker_running(output, exit_code=1), create_test_job())
+
+    [exported] = logs.get_finished_logs()
+    record = exported.log_record
+    assert record.severity_number == SeverityNumber.WARN
+    assert record.body.startswith("…[truncated to last")
+    assert record.body.endswith("RuntimeError: boom")
+    assert record.attributes["cronjob.status"] == "failure"
+    assert record.attributes["cronjob.exit_code"] == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_job_emits_no_record_for_a_job_that_printed_nothing(exported_logs):
+    """No output, no record: the run's span already says that the job ran."""
+    logs, spans = exported_logs
+    mock_docker = _docker_running("")
+    stream = mock_docker.containers.get.return_value.exec.return_value.start.return_value
+    stream.read_out = AsyncMock(side_effect=[None])
+
+    await execute_job(mock_docker, create_test_job())
+
+    assert logs.get_finished_logs() == ()
+    assert len(spans.get_finished_spans()) == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_job_emits_no_record_at_limit_zero(exported_logs, monkeypatch):
+    """SUCCESS_OUTPUT_CHARS=0 keeps a successful job's output out of the records too."""
+    logs, _ = exported_logs
+    monkeypatch.setattr(executor, "SUCCESS_OUTPUT_CHARS", 0)
+
+    await execute_job(_docker_running("SECRET_LOOKING_OUTPUT"), create_test_job())
+
+    assert logs.get_finished_logs() == ()
+
+
+@pytest.mark.asyncio
+async def test_execute_job_cuts_the_record_like_the_log_line(exported_logs, monkeypatch):
+    """The record holds the same cut output as the scheduler's own log line."""
+    logs, _ = exported_logs
+    monkeypatch.setattr(executor, "SUCCESS_OUTPUT_CHARS", 50)
+
+    await execute_job(_docker_running("HEAD" + "x" * 500 + "LATE_DETAIL"), create_test_job())
+
+    [exported] = logs.get_finished_logs()
+    assert exported.log_record.body.startswith("HEAD")
+    assert exported.log_record.body.endswith("…[truncated to first 50 chars]")

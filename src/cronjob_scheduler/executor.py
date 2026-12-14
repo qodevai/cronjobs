@@ -15,6 +15,7 @@ from cronjob_scheduler.models import Job
 from cronjob_scheduler.telemetry import (
     cronjob_duration,
     cronjob_executions,
+    emit_job_output,
     record_last_run,
     tracer,
 )
@@ -170,17 +171,20 @@ async def execute_job(docker_client: aiodocker.Docker, job: Job) -> int:
 
             # Log output for all executions
             output = "".join(output_lines).strip() if output_lines else "(no output)"
+            printed = bool(output_lines and output)
 
             if exit_code == 0:
                 status = "success"
                 if output and SUCCESS_OUTPUT_CHARS:
+                    shown = _head(output, SUCCESS_OUTPUT_CHARS)
                     logger.info(
                         "Job %s completed successfully (exit code: %d). Output: %s",
                         job.id,
                         exit_code,
-                        _head(output, SUCCESS_OUTPUT_CHARS),
+                        shown,
                     )
                 else:
+                    shown = ""
                     logger.info(
                         "Job %s completed successfully (exit code: %d)",
                         job.id,
@@ -189,11 +193,22 @@ async def execute_job(docker_client: aiodocker.Docker, job: Job) -> int:
             else:
                 status = "failure"
                 span.set_status(Status(StatusCode.ERROR, f"exit code {exit_code}"))
+                shown = _tail(output, FAILURE_OUTPUT_CHARS)
                 logger.warning(
                     "Job %s failed with exit code %d. Output: %s",
                     job.id,
                     exit_code,
-                    _tail(output, FAILURE_OUTPUT_CHARS),
+                    shown,
+                )
+
+            if printed and shown:
+                # Inside the span, so that the record carries the run's trace and span id.
+                emit_job_output(
+                    shown,
+                    job_id=job.id,
+                    container_name=job.container_name,
+                    status=status,
+                    exit_code=exit_code,
                 )
 
             return exit_code

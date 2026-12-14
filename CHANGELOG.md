@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **A job's output is exported as an OpenTelemetry log record.** With telemetry enabled,
+  each run that printed something produces one log record: the whole output as the body
+  (cut to the limits of the scheduler's own log), the attributes `cronjob.job_id`,
+  `cronjob.container_name`, `cronjob.status` and `cronjob.exit_code`, and the trace and
+  span id of the run's `cronjob.execute` span. A backend can show a run's output with the
+  run, and the output stays one record; container log collection splits it into one
+  record per line. `INFO` for a successful run, `WARN` for a failed one.
+
+  **If you have telemetry enabled, job output now goes to your OTLP backend** (to
+  `/v1/logs` of the configured endpoint, or to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`). Set
+  `OTEL_LOGS_EXPORTER=none` to keep it out; metrics and traces stay on.
+
 ## [2.4.2] - 2026-12-14
 
 ### Changed
